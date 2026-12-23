@@ -1,0 +1,14 @@
+{
+  "name": "briansstreamingmusic",
+  "version": "0.1.0",
+  "description": "Open-source, self-hosted music sharing: upload, stream, comment on the waveform.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "admin": "node --disable-warning=ExperimentalWarning cli.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  }
+}

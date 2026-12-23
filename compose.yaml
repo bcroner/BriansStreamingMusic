@@ -1,0 +1,14 @@
+services:
+  music:
+    build: .
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    volumes: ["music:/data"]
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      REGISTRATION: ${REGISTRATION:-open}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-1024}
+      QUOTA_MB: ${QUOTA_MB:-0}
+volumes:
+  music:
