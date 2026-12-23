@@ -176,7 +176,7 @@ async function copy(text, done) {
   try { await navigator.clipboard.writeText(text); toast(done); } catch { toast('Copying is blocked here. Select the text and copy it yourself.'); }
 }
 function share(track) {
-  const link = location.origin + track.url;
+  const link = track.original?.url || location.origin + track.url;
   const embed = `<iframe src="${location.origin}/embed/${track.id}${secretOf(track)}" width="100%" height="152" style="border:0" allow="autoplay" title="${`${track.title} by ${track.user.name}`.replace(/[&"<>]/g, (c) => `&#${c.charCodeAt(0)};`)}"></iframe>`;
   const linkBox = h('input', { readonly: true, value: link, onfocus: (e) => e.target.select() });
   const codeBox = h('textarea', { readonly: true, rows: 4, value: embed, onfocus: (e) => e.target.select() });
@@ -184,10 +184,11 @@ function share(track) {
   dialog(`Share ${track.title}`,
     track.visibility === 'private' && h('p', {}, 'This track is private. Anyone with this link can listen.'),
     field('Link', linkBox),
-    now > 0 && h('label', { class: 'check' }, h('input', { type: 'checkbox', onchange: (e) => { linkBox.value = link + (e.target.checked ? `${link.includes('?') ? '&' : '?'}t=${now}` : ''); } }), h('span', {}, `Start at ${clock(now * 1000)}`)),
+    track.original && h('p', {}, `This is the track's own page on ${track.original.server}.`),
+    now > 0 && !track.original && h('label', { class: 'check' }, h('input', { type: 'checkbox', onchange: (e) => { linkBox.value = link + (e.target.checked ? `${link.includes('?') ? '&' : '?'}t=${now}` : ''); } }), h('span', {}, `Start at ${clock(now * 1000)}`)),
     h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => copy(linkBox.value, 'Link copied.') }, 'Copy link')),
-    field('Player for your own site', codeBox),
-    h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => copy(embed, 'Code copied.') }, 'Copy code')));
+    !track.original && [field('Player for your own site', codeBox),
+      h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => copy(embed, 'Code copied.') }, 'Copy code'))]);
 }
 async function addToPlaylist(track) {
   const { playlists } = await api('GET', `/api/me/playlists?track=${track.id}`);
@@ -233,7 +234,7 @@ function trackForm(track, button, done) {
     h('div', { class: 'pair' },
       field('Artwork', picture, 'Leave empty to use a ring drawn from the waveform.'),
       field('License', h('select', { name: 'license' }, session.licenses.map((l) => h('option', { value: l, selected: l === track.license }, LICENSE_NAMES[l]))))),
-    h('fieldset', {}, h('legend', {}, 'Who can hear it'), visibility('public', 'Everyone', 'It appears on your profile, in search and for your followers.'), visibility('private', 'People with the link', 'It stays out of search and off your profile.')),
+    h('fieldset', {}, h('legend', {}, 'Who can hear it'), visibility('public', 'Everyone', `It appears on your profile, in search and for your followers${session.server ? ', here and on other servers' : ''}.`), visibility('private', 'People with the link', 'It stays out of search and off your profile.')),
     h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'downloadable', checked: track.downloadable }), h('span', {}, 'Let listeners download the original file')),
   ], button, async (data) => {
     if (picture.files[0]) await api('PUT', `/api/tracks/${track.id}/art`, picture.files[0]);
@@ -271,9 +272,19 @@ async function feed() {
   signedIn();
   return browse('Following', '/api/feed', 'Follow a few people and their tracks and reposts will appear here, newest first.');
 }
+// "@name@server" or a pasted link: ask that server, then open the result here.
+async function lookUp(address) {
+  try { await go((await api('POST', '/api/resolve', { text: address })).url, true); return null; } catch (error) {
+    return { title: 'Search', body: h('div', { class: 'narrow' }, h('h1', {}, `Looking up ${address}`), h('p', {}, error.message), h('p', {}, 'An address looks like @name@server. You can also paste a link to an artist or a track.')) };
+  }
+}
 async function search() {
   const q = new URLSearchParams(location.search).get('q') || '';
-  if (!q.trim()) return { title: 'Search', body: h('div', {}, h('h1', {}, 'Search'), h('p', { class: 'empty' }, 'Type a title, a person, a genre or a tag in the box above.')) };
+  if (session.server && /^(https?:\/\/\S+|@?[\w.-]+@[\w.-]+(:\d+)?)$/.test(q.trim())) {
+    if (session.me) return lookUp(q.trim());
+    return { title: 'Search', body: h('div', { class: 'narrow' }, h('h1', {}, 'Search'), h('p', {}, h('a', { href: `/login?then=${encodeURIComponent(location.pathname + location.search)}` }, 'Sign in'), ' to look up artists on other servers.')) };
+  }
+  if (!q.trim()) return { title: 'Search', body: h('div', {}, h('h1', {}, 'Search'), h('p', { class: 'empty' }, `Type a title, a person, a genre or a tag in the box above.${session.server ? ' For an artist on another server, type their address, such as @name@server.' : ''}`)) };
   const path = `/api/search?q=${encodeURIComponent(q)}`;
   const { people, playlists } = await api('GET', path);
   return { title: `Search: ${q}`, body: h('div', {}, h('h1', {}, `Results for ${q}`),
@@ -290,6 +301,7 @@ async function trackPage(handle, slug) {
     h('div', { class: 'track-names' }, h('div', { class: 'row-head' }, track.stream && pressButton(track, queue), h('div', {}, h('h1', {}, track.title), h('p', {}, h('a', { href: `/${track.user.handle}` }, track.user.name)))),
       h('p', { class: 'facts' }, h('span', { class: 'time' }, clock(track.duration)), h('span', {}, plural(track.plays, 'play')), track.published && h('span', {}, `Published ${ago(track.published)}`), track.visibility === 'private' && h('span', {}, 'Private'))));
   const notices = [
+    track.original && h('p', { class: 'note' }, `From ${track.original.server}. `, h('a', { href: track.original.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open the original page')),
     track.removed && h('p', { class: 'warn' }, `The people running this server took this track down: ${track.removed}`),
     track.status === 'processing' && h('p', { class: 'warn' }, 'This track is being converted. It will be playable in a moment.'),
     track.status === 'failed' && h('p', { class: 'warn' }, track.error || 'This track could not be converted.'),
@@ -374,15 +386,19 @@ async function profile(handle) {
     content = await trackList(`${base}/${kind}`, { tracks: `${who} not published a track yet.`, reposts: `${who} not reposted anything yet.`, likes: `${who} not liked anything yet.` }[kind]);
   }
   const link = (name, label) => h('a', { href: `/${user.handle}${name === 'tracks' ? '' : `?tab=${name}`}`, 'aria-current': tab === name ? 'page' : null }, label);
+  const followLabel = () => (user.pending ? 'Requested' : user.following ? 'Following' : 'Follow');
   const follow = h('button', { type: 'button', 'aria-pressed': String(user.following), onclick: act(async () => {
-    user.following = (await api(user.following ? 'DELETE' : 'PUT', `${base}/follow`)).following;
-    follow.textContent = user.following ? 'Following' : 'Follow';
-    follow.setAttribute('aria-pressed', String(user.following));
-  }) }, user.following ? 'Following' : 'Follow');
+    const now = await api(user.following ? 'DELETE' : 'PUT', `${base}/follow`);
+    user.following = now.following; user.pending = !!now.pending;
+    const draw = () => { follow.textContent = followLabel(); follow.setAttribute('aria-pressed', String(user.following)); };
+    draw();
+    // The other server usually answers within a second or two.
+    if (user.pending) setTimeout(async () => { const found = await api('GET', base).catch(() => null); if (found && user.pending && follow.isConnected) { Object.assign(user, { following: found.user.following, pending: found.user.pending }); draw(); } }, 1500);
+  }) }, followLabel());
   return { title: user.name, body: h('div', {},
-    h('section', { class: 'profile' }, avatar(user), h('div', {}, h('h1', {}, user.name), h('p', { class: 'note' }, `@${user.handle}`), user.bio && h('p', { class: 'words' }, rich(user.bio)),
-      h('div', { class: 'actions' }, user.mine ? h('a', { class: 'button', href: '/settings' }, 'Edit profile') : follow, h('a', { class: 'quiet', href: `/${user.handle}/feed.xml` }, 'Podcast feed')))),
-    h('nav', { class: 'tabs', 'aria-label': 'Profile' }, link('tracks', plural(user.counts.tracks, 'track')), link('reposts', 'Reposts'), link('likes', 'Likes'), link('playlists', 'Playlists'), link('followers', plural(user.counts.followers, 'follower')), link('following', `${user.counts.following.toLocaleString()} following`)),
+    h('section', { class: 'profile' }, avatar(user), h('div', {}, h('h1', {}, user.name), h('p', { class: 'note' }, user.address || `@${user.handle}`, user.address && h('button', { type: 'button', class: 'quiet copy', onclick: () => copy(user.address, 'Address copied.') }, 'Copy address')), user.bio && h('p', { class: 'words' }, rich(user.bio)),
+      h('div', { class: 'actions' }, user.mine ? h('a', { class: 'button', href: '/settings' }, 'Edit profile') : follow, user.original ? h('a', { class: 'quiet', href: user.original.url, target: '_blank', rel: 'noopener noreferrer' }, `Open on ${user.original.server}`) : h('a', { class: 'quiet', href: `/${user.handle}/feed.xml` }, 'Podcast feed')))),
+    h('nav', { class: 'tabs', 'aria-label': 'Profile' }, link('tracks', plural(user.counts.tracks, 'track')), link('reposts', 'Reposts'), !user.original && [link('likes', 'Likes'), link('playlists', 'Playlists'), link('followers', plural(user.counts.followers, 'follower')), link('following', `${user.counts.following.toLocaleString()} following`)]),
     content) };
 }
 
@@ -534,13 +550,13 @@ async function settings() {
     h('p', {}, 'Everything you have made here, in one file: tracks, playlists, likes, comments and who you follow, with links to your original audio.'),
     h('div', { class: 'actions' }, h('a', { class: 'button', href: '/api/me/export', download: true }, 'Download my data')),
     h('h2', {}, 'Delete account'),
-    h('p', {}, 'Deletes your profile, tracks, comments and playlists from this server. This cannot be undone.'),
+    h('p', {}, `Deletes your profile, tracks, comments and playlists from this server${session.server ? ', and asks other servers to delete their copies' : ''}. Your handle can't be used again. This cannot be undone.`),
     form([password('password', 'Password', 'current-password')], 'Delete my account', async (data) => { await api('POST', '/api/me/delete', Object.fromEntries(data)); session.me = null; toast('Account deleted.'); go('/'); })) };
 }
 
 async function admin() {
   signedIn();
-  const { reports } = await api('GET', '/api/admin/reports');
+  const [{ reports }, { servers }] = await Promise.all([api('GET', '/api/admin/reports'), session.server ? api('GET', '/api/admin/servers') : { servers: null }]);
   const again = () => render(scrollY);
   const button = (label, method) => h('button', { type: 'button', class: 'quiet', onclick: act(async () => { await method(); await again(); }) }, label);
   return { title: 'Reports', body: h('div', { class: 'narrow' }, h('h1', {}, 'Reports'), reports.length ? reports.map((r) => h('section', { class: r.closed ? 'job closed' : 'job' },
@@ -550,7 +566,12 @@ async function admin() {
     h('div', { class: 'track-actions' },
       r.track.removed === null ? h('button', { type: 'button', class: 'quiet', onclick: () => { const box = dialog(`Take down ${r.track.title}`, form([field('Reason', h('input', { name: 'reason', required: true, maxlength: 500 }), 'The artist sees this.')], 'Take down', async (data) => { await api('POST', `/api/admin/tracks/${r.track.id}/remove`, { reason: data.get('reason') }); box.close(); await again(); })); } }, 'Take track down') : button('Put track back', () => api('POST', `/api/admin/tracks/${r.track.id}/restore`)),
       button(r.track.ownerSuspended ? `Unsuspend @${r.track.owner}` : `Suspend @${r.track.owner}`, () => api('POST', `/api/admin/users/${r.track.owner}/${r.track.ownerSuspended ? 'unsuspend' : 'suspend'}`)),
-      !r.closed && button('Close report', () => api('POST', `/api/admin/reports/${r.id}/close`))))) : h('p', { class: 'empty' }, 'No reports.')) };
+      !r.closed && button('Close report', () => api('POST', `/api/admin/reports/${r.id}/close`))))) : h('p', { class: 'empty' }, 'No reports.'),
+    servers && h('section', {}, h('h2', {}, 'Other servers'),
+      servers.length > 0 && h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Server', 'People', 'Tracks', 'State', ''].map((t) => h('th', { scope: 'col' }, t)))), h('tbody', {}, servers.map((s) => h('tr', {},
+        h('td', {}, s.domain), h('td', {}, s.people.toLocaleString()), h('td', {}, s.tracks.toLocaleString()), h('td', {}, s.blocked ? 'Blocked' : s.fails ? `Not answering, ${plural(s.waiting, 'message')} waiting` : 'Connected'),
+        h('td', {}, s.blocked ? button('Unblock', () => api('DELETE', `/api/admin/servers/${s.domain}/block`)) : h('button', { type: 'button', class: 'quiet', onclick: () => confirmDelete(`Block ${s.domain}?`, 'Its people, tracks and comments are removed from here, and follows in both directions end. Unblocking does not bring them back.', 'Block server', async () => { await api('PUT', `/api/admin/servers/${s.domain}/block`); await again(); }) }, 'Block'))))))),
+      form([field('Block a server', h('input', { name: 'domain', required: true, placeholder: 'spam.example', autocapitalize: 'none' }))], 'Block server', async (data) => { await api('PUT', `/api/admin/servers/${encodeURIComponent(data.get('domain'))}/block`); await again(); }))) };
 }
 
 async function account(joining) {

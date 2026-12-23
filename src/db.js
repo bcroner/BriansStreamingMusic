@@ -129,6 +129,57 @@ CREATE TABLE reports (
   closed INTEGER,
   created INTEGER NOT NULL
 );
+`, `
+ALTER TABLE users ADD COLUMN domain TEXT;
+ALTER TABLE users ADD COLUMN actor_uri TEXT;
+ALTER TABLE users ADD COLUMN inbox TEXT;
+ALTER TABLE users ADD COLUMN shared_inbox TEXT;
+ALTER TABLE users ADD COLUMN outbox TEXT;
+ALTER TABLE users ADD COLUMN key_id TEXT;
+ALTER TABLE users ADD COLUMN public_key TEXT;
+ALTER TABLE users ADD COLUMN private_key TEXT;
+ALTER TABLE users ADD COLUMN web_url TEXT;
+ALTER TABLE users ADD COLUMN image_url TEXT;
+ALTER TABLE users ADD COLUMN refreshed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN listed INTEGER NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX users_actor ON users(actor_uri);
+CREATE INDEX users_key ON users(key_id);
+CREATE INDEX users_domain ON users(domain);
+ALTER TABLE tracks ADD COLUMN uri TEXT;
+ALTER TABLE tracks ADD COLUMN web_url TEXT;
+ALTER TABLE tracks ADD COLUMN stream_url TEXT;
+ALTER TABLE tracks ADD COLUMN stream_type TEXT;
+ALTER TABLE tracks ADD COLUMN image_url TEXT;
+ALTER TABLE tracks ADD COLUMN comments_url TEXT;
+ALTER TABLE tracks ADD COLUMN remote_likes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN remote_reposts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN remote_plays INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN refreshed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tracks ADD COLUMN federated INTEGER NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX tracks_uri ON tracks(uri);
+ALTER TABLE comments ADD COLUMN uri TEXT;
+ALTER TABLE comments ADD COLUMN synced INTEGER NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX comments_uri ON comments(uri);
+ALTER TABLE follows ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE servers (
+  domain TEXT PRIMARY KEY,
+  blocked INTEGER NOT NULL DEFAULT 0,
+  fails INTEGER NOT NULL DEFAULT 0,
+  next INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain TEXT NOT NULL,
+  inbox TEXT NOT NULL,
+  key_id TEXT NOT NULL,
+  private_key TEXT NOT NULL,
+  body TEXT NOT NULL,
+  tries INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL
+);
+CREATE INDEX deliveries_domain ON deliveries(domain, id);
+CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE retired_handles (handle TEXT PRIMARY KEY);
 `];
 
 export function openDb(dataDir) {

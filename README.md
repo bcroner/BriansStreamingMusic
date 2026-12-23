@@ -2,7 +2,9 @@
 
 An open-source alternative to SoundCloud that you run yourself. Musicians upload tracks, listeners stream them and leave comments at exact moments in the song.
 
-Version 0.1. It works end to end and has a test suite, but nobody has run it in public yet.
+Separate servers can connect: follow an artist on another server and their tracks arrive in your feed.
+
+Version 0.2. It works end to end and has a test suite, but nobody has run it in public yet.
 
 ## Run it
 
@@ -40,7 +42,7 @@ Or with Docker: `docker compose up --build`
 - *Most played* is a plain count of the last seven days.
 - A play counts after 30 seconds of listening, or half of a shorter track, at most once per listener per hour. Artists' own plays don't count. The browser reports plays, so a determined person could still inflate them.
 
-**Privacy.** No email address, no ads, no analytics and no requests to other companies. Listener addresses are hashed with a key that is thrown away at every restart.
+**Privacy.** No email address, no ads and no analytics. A listener's browser only ever talks to the server they are on. Listener addresses are hashed with a key that is thrown away at every restart.
 
 ## Settings
 
@@ -49,6 +51,7 @@ Set these as environment variables.
 | Name | Default | What it does |
 | --- | --- | --- |
 | `PUBLIC_URL` | | The address people use, such as `https://music.example.com`. Set this in public; `https` also turns on secure cookies. |
+| `FEDERATION` | `off` | `on` connects to other servers. Needs `PUBLIC_URL`; see below. |
 | `PORT`, `HOST` | `8080`, `0.0.0.0` | Where to listen |
 | `DATA_DIR` | `data` | Where the database, audio and pictures go |
 | `SITE_NAME` | Brian's Streaming Music | Name shown on the site |
@@ -58,6 +61,22 @@ Set these as environment variables.
 | `STREAM_KBPS` | `160` | Quality of the AAC streaming copy |
 | `TRUST_PROXY` | | `1` when behind a reverse proxy that sets `X-Forwarded-For` |
 | `FFMPEG`, `FFPROBE` | `ffmpeg`, `ffprobe` | Location of the tools |
+
+## Connecting to other servers
+
+Set `FEDERATION=on` and `PUBLIC_URL=https://your.address`. Choose the address carefully: other servers know your people by it, so changing it later cuts every connection.
+
+Everyone then has a full address such as `@ann@music.example.com`, shown on their profile. Type someone's address, or paste a link to their profile or a track, into the search box to open them on your own server. From there you can follow, play, like, repost and comment as usual.
+
+- **What travels:** public tracks with their details, artwork and waveform; likes, reposts and public comments. Private tracks never leave, nor do comments on them.
+- **Who is in charge:** the artist's server. When they edit, hide or delete a track or remove a comment, connected copies follow.
+- **Audio stays at its source.** Your server relays it to your listeners, so the artist's server sees your server and not the listener. Relayed audio uses your bandwidth.
+- **Play counts are not combined.** Plays on your server don't add to the count on the artist's server.
+- **New** and **Most played** list your own server only. Following, search and tags include tracks your server knows from elsewhere.
+- **Moderation:** at `/admin` you can block a server, which removes everything from it and its subdomains. You can also take down single tracks or suspend single people from elsewhere, for your server only.
+- **Deleting is a request.** Other servers running this software honour it; nobody can force one that doesn't.
+
+It uses [ActivityPub](https://www.w3.org/TR/activitypub/), the standard behind Mastodon, with WebFinger and signed requests. It is designed so Mastodon users can follow artists here and reply to tracks, but it has only been tested between servers running this software. Messages signed with the newer RFC 9421 method are not understood yet.
 
 ## Running it for the public
 
@@ -69,7 +88,7 @@ Set these as environment variables.
 
 ## Not built yet
 
-- Servers talking to each other (ActivityPub), so that following works across sites
+- Moving an account from one server to another
 - Paying artists: tips, sales or subscriptions
 - Phone apps and offline listening
 - Resumable uploads, adaptive bitrate and object storage or a CDN
@@ -87,10 +106,12 @@ There are no package dependencies: the server uses Node's own HTTP and SQLite, a
 | `src/app.js` | Every route and who may do what |
 | `src/audio.js` | Converting uploads, waveform and loudness analysis |
 | `src/db.js` | Tables and migrations |
+| `src/federation.js` | Connecting to other servers: what is sent, and what is believed |
+| `src/remote.js` | Safe requests to other servers, and signatures |
 | `src/auth.js`, `src/http.js` | Passwords, sessions, rate limits; files and requests |
 | `public/app.js` | The pages |
 | `public/player.js`, `public/wave.js` | Playback and waveform drawing |
-| `test/app.test.js` | Tests; run `npm test` |
+| `test/` | Tests; run `npm test`. The federation tests run three servers and a hostile one. |
 
 ## License
 

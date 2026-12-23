@@ -123,6 +123,9 @@ dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem 1rem; } dt { co
 .profile { display: flex; gap: 1.5rem; align-items: start; }
 .profile > .avatar { width: 8rem; height: 8rem; font-size: 3.5rem; }
 .profile h1 { margin: 0; }
+.copy { margin-left: 1rem; }
+.scroll + form { margin-top: 2rem; }
+.track > .note { margin: -.5rem 0 1rem; }
 .profile .note { margin-bottom: .75rem; }
 .tabs { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; border-bottom: 1px solid var(--line); margin: 1.5rem 0 2rem; }
 .tabs a { text-decoration: none; padding: .5rem 0; font-weight: 500; }

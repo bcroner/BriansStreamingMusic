@@ -27,7 +27,7 @@ if (!commands[command] || !handle) {
   process.exit(1);
 }
 const db = openDb(configFromEnv(process.env).dataDir);
-const user = db.get('SELECT * FROM users WHERE handle = ?', handle.toLowerCase());
+const user = db.get('SELECT * FROM users WHERE domain IS NULL AND handle = ?', handle.toLowerCase());
 if (!user) {
   console.error(`No account called ${handle}.`);
   process.exitCode = 1;

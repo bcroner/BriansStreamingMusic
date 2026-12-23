@@ -27,16 +27,21 @@ export function router() {
   };
 }
 
-export async function readJson(req, limit = 256 * 1024) {
-  if (!/^application\/json\b/.test(req.headers['content-type'] || '')) fail(415, 'Send JSON.');
+export async function readBody(req, limit) {
   const parts = [];
   let size = 0;
   for await (const part of req) {
     if ((size += part.length) > limit) fail(413, 'That is too much text.');
     parts.push(part);
   }
+  return Buffer.concat(parts);
+}
+
+export async function readJson(req, limit = 256 * 1024) {
+  if (!/^application\/json\b/.test(req.headers['content-type'] || '')) fail(415, 'Send JSON.');
+  const raw = await readBody(req, limit);
   let body;
-  try { body = JSON.parse(Buffer.concat(parts).toString('utf8')); } catch { fail(400, 'The JSON could not be read.'); }
+  try { body = JSON.parse(raw.toString('utf8')); } catch { fail(400, 'The JSON could not be read.'); }
   if (!body || typeof body !== 'object' || Array.isArray(body)) fail(400, 'Send a JSON object.');
   return body;
 }
@@ -88,7 +93,3 @@ export async function sendFile(req, res, file, headers) {
   if (req.method === 'HEAD' || !info.size) return res.end();
   await pipeline(createReadStream(file, { start, end }), res).catch(() => res.destroy()); // listener skipped away
 }
-
-export const escapeXml = (text) => String(text)
-  .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '')
-  .replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

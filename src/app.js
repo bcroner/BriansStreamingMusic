@@ -6,11 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
 import { checkTools, processAudio, processImage } from './audio.js';
 import { checkPassword, createSession, hashPassword, newId, rateLimiter, sessionUser, sha256, token } from './auth.js';
-import { HttpError, escapeXml, fail, readJson, router, saveBody, sendFile } from './http.js';
+import { HttpError, fail, readBody, readJson, router, saveBody, sendFile } from './http.js';
+import { createFederation, wantsActivity } from './federation.js';
+import { escapeXml, slugify, tidy } from './text.js';
+
+export { slugify };
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const TYPES = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.txt': 'text/plain; charset=utf-8' };
-const RESERVED = new Set(['api', 'media', 'static', 'embed', 'oembed', 'admin', 'search', 'upload', 'settings', 'activity', 'feed', 'library', 'login', 'join', 'about', 'tag', 'new', 'top', 'help', 'favicon.ico', 'robots.txt']);
+const RESERVED = new Set(['api', 'media', 'static', 'embed', 'oembed', 'admin', 'search', 'upload', 'settings', 'activity', 'feed', 'library', 'login', 'join', 'about', 'tag', 'new', 'top', 'help', 'ap', 'nodeinfo', 'favicon.ico', 'robots.txt']);
 export const LICENSES = ['all-rights-reserved', 'cc-by', 'cc-by-sa', 'cc-by-nc', 'cc-by-nc-sa', 'cc-by-nd', 'cc-by-nc-nd', 'cc0'];
 const REPORT_KINDS = ['copyright', 'abuse', 'spam', 'other'];
 const HOUR = 3600_000;
@@ -18,7 +22,8 @@ const PAGE = 20;
 const IMAGE_LIMIT = 20 * 1024 * 1024;
 
 const VISIBLE = "t.visibility = 'public' AND t.status = 'ready' AND t.removed IS NULL AND u.suspended = 0";
-const TRACK = `SELECT t.*, u.handle, u.name AS user_name, u.avatar AS user_avatar, u.suspended,
+const LOCAL = 't.uri IS NULL';
+const TRACK = `SELECT t.*, u.handle, u.name AS user_name, u.avatar AS user_avatar, u.suspended, u.domain, u.actor_uri, u.inbox,
   (SELECT count(*) FROM likes WHERE track_id = t.id) AS likes,
   (SELECT count(*) FROM reposts WHERE track_id = t.id) AS reposts,
   (SELECT count(*) FROM comments WHERE track_id = t.id) AS comments,
@@ -27,17 +32,9 @@ const TRACK = `SELECT t.*, u.handle, u.name AS user_name, u.avatar AS user_avata
   EXISTS (SELECT 1 FROM reposts WHERE track_id = t.id AND user_id = :me) AS reposted /*more*/
   FROM tracks t JOIN users u ON u.id = t.user_id`;
 
-export function slugify(text, fallback) {
-  const slug = text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
-    .replace(/['’]/g, '').replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 80);
-  return slug || fallback;
-}
-
 function text(value, label, { max, min = 0, lines = false }) {
   if (typeof value !== 'string') fail(400, `${label} must be text.`);
-  let clean = value.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '');
-  if (!lines) clean = clean.replace(/\n/g, ' ');
-  clean = clean.trim();
+  const clean = tidy(value, { lines });
   if ([...clean].length < min) fail(400, min === 1 ? `${label} can't be empty.` : `${label} needs at least ${min} characters.`);
   if ([...clean].length > max) fail(400, `${label} can be up to ${max} characters.`);
   return clean;
@@ -66,6 +63,7 @@ export async function createApp(config) {
     avatar: (u) => path.join(dir.images, `u-${u.id}.jpg`),
   };
 
+  let federation;
   // ---- Converting uploads, one at a time ----
   const queue = [];
   let working = null;
@@ -75,6 +73,7 @@ export async function createApp(config) {
     try {
       const { durationMs, loudness, wave } = await processAudio(config, file.original(t), file.stream(t));
       db.run("UPDATE tracks SET status = 'ready', error = '', duration = ?, loudness = ?, wave = ? WHERE id = ?", durationMs, loudness, wave, id);
+      federation.tell.trackChanged(id);
     } catch (error) {
       db.run("UPDATE tracks SET status = 'failed', error = ? WHERE id = ?", error.message, id);
     }
@@ -87,12 +86,10 @@ export async function createApp(config) {
       working = null;
     })();
   }
-  for (const t of db.all("SELECT id FROM tracks WHERE status = 'processing' ORDER BY created")) enqueue(t.id);
-
   const deleteTrackFiles = (t) => Promise.all([file.original(t), file.stream(t), file.art(t)].map((f) => rm(f, { force: true })));
 
   // ---- Shaping data for the browser ----
-  const userCard = (u) => ({ handle: u.handle, name: u.name, avatar: u.avatar ? `/media/avatar/${u.id}.jpg?v=${u.avatar}` : null });
+  const userCard = (u) => ({ handle: u.handle, name: u.name, server: u.domain || undefined, avatar: u.avatar ? `/media/avatar/${u.id}.jpg?v=${u.avatar}` : null });
 
   function trackJson(t, me) {
     const owner = me?.id === t.user_id;
@@ -101,13 +98,14 @@ export async function createApp(config) {
     return {
       id: t.id, slug: t.slug, title: t.title, description: t.description, genre: t.genre, license: t.license,
       tags: t.tags ? t.tags.split(' ') : [],
-      user: { handle: t.handle, name: t.user_name, avatar: t.user_avatar ? `/media/avatar/${t.user_id}.jpg?v=${t.user_avatar}` : null },
+      user: { handle: t.handle, name: t.user_name, server: t.domain || undefined, avatar: t.user_avatar ? `/media/avatar/${t.user_id}.jpg?v=${t.user_avatar}` : null },
       visibility: t.visibility, status: t.status, duration: t.duration, loudness: t.loudness, wave: t.wave,
       art: t.art ? `/media/art/${t.id}.jpg${query(`v=${t.art}`)}` : null,
       stream: t.status === 'ready' ? `/media/stream/${t.id}.m4a${query()}` : null,
       download: t.downloadable || owner ? `/media/original/${t.id}${query()}` : null,
       url: `/${t.handle}/${encodeURIComponent(t.slug)}${query()}`,
-      plays: t.plays, likes: t.likes, reposts: t.reposts, comments: t.comments,
+      plays: t.plays + t.remote_plays, likes: Math.max(t.likes, t.remote_likes), reposts: Math.max(t.reposts, t.remote_reposts), comments: t.comments,
+      ...(t.uri && { original: { server: t.domain, url: t.web_url } }),
       liked: !!t.liked, reposted: !!t.reposted, published: t.published, created: t.created,
       ...(t.removed !== null && { removed: t.removed }),
       ...(t.reposter && { repostedBy: { handle: t.reposter, name: t.reposter_name } }),
@@ -158,6 +156,10 @@ export async function createApp(config) {
     return slug;
   }
 
+  federation = createFederation({ config, db, on, dir, file, limits, throttle, need, needAdmin, visible: VISIBLE, freeSlug, licenses: LICENSES, notify, deleteTrackFiles, readBody });
+  const { tell } = federation;
+  for (const t of db.all("SELECT id FROM tracks WHERE status = 'processing' ORDER BY created")) enqueue(t.id);
+
   // ---- Accounts ----
   const cookie = (value, maxAge) => `session=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${config.publicUrl.startsWith('https:') ? '; Secure' : ''}`;
   const signIn = (ctx, user) => {
@@ -172,7 +174,7 @@ export async function createApp(config) {
 
   on('GET', '/api/session', (ctx) => ({
     me: ctx.me && meJson(ctx.me), siteName: config.siteName, registration: config.registration,
-    maxUploadBytes: config.maxUploadBytes, licenses: LICENSES,
+    maxUploadBytes: config.maxUploadBytes, server: federation.enabled ? federation.host : null, licenses: LICENSES,
   }));
   on('POST', '/api/join', async (ctx) => {
     if (!config.registration) fail(403, 'This server is not taking new accounts.');
@@ -183,7 +185,7 @@ export async function createApp(config) {
     if (typeof body.password !== 'string' || body.password.length < 10 || body.password.length > 200) fail(400, 'Use a password of at least 10 characters.');
     const name = text(body.name || handle, 'Name', { min: 1, max: 60 });
     const password = await hashPassword(body.password);
-    if (RESERVED.has(handle) || db.get('SELECT 1 FROM users WHERE handle = ?', handle)) fail(409, 'That handle is taken.');
+    if (RESERVED.has(handle) || db.get('SELECT 1 FROM users WHERE handle = ?', handle) || db.get('SELECT 1 FROM retired_handles WHERE handle = ?', handle)) fail(409, 'That handle is taken.');
     const { lastInsertRowid } = db.run('INSERT INTO users (handle, name, password, created) VALUES (?,?,?,?)', handle, name, password, Date.now());
     return signIn(ctx, db.get('SELECT * FROM users WHERE id = ?', lastInsertRowid));
   });
@@ -192,7 +194,7 @@ export async function createApp(config) {
     const handle = String(body.handle ?? '').trim().toLowerCase().slice(0, 60);
     throttle(ctx, 'login', 20, HOUR / 4, ctx.ip);
     throttle(ctx, 'login-as', 10, HOUR / 4, `${ctx.ip}:${handle}`);
-    const user = db.get('SELECT * FROM users WHERE handle = ?', handle);
+    const user = db.get('SELECT * FROM users WHERE handle = ? AND domain IS NULL', handle);
     if (!await checkPassword(String(body.password ?? '').slice(0, 200), user?.password)) fail(401, 'That handle and password do not match.');
     if (user.suspended) fail(403, 'This account is suspended. Contact whoever runs this server.');
     return signIn(ctx, user);
@@ -208,6 +210,7 @@ export async function createApp(config) {
     const name = 'name' in body ? text(body.name, 'Name', { min: 1, max: 60 }) : me.name;
     const bio = 'bio' in body ? text(body.bio, 'Bio', { max: 2000, lines: true }) : me.bio;
     db.run('UPDATE users SET name = ?, bio = ? WHERE id = ?', name, bio, me.id);
+    tell.userChanged({ ...me, name, bio });
     return { me: meJson({ ...me, name, bio }) };
   });
   on('POST', '/api/me/password', async (ctx) => {
@@ -225,14 +228,16 @@ export async function createApp(config) {
     throttle(ctx, 'image', 60, HOUR);
     await saveImage(ctx, file.avatar(me));
     db.run('UPDATE users SET avatar = ? WHERE id = ?', Date.now(), me.id);
-    return { me: meJson(db.get('SELECT * FROM users WHERE id = ?', me.id)) };
+    const user = db.get('SELECT * FROM users WHERE id = ?', me.id);
+    tell.userChanged(user);
+    return { me: meJson(user) };
   });
   on('GET', '/api/me/export', (ctx) => {
     const me = need(ctx);
     const base = ctx.origin;
     ctx.res.setHeader('Content-Disposition', `attachment; filename="${me.handle}-export.json"`);
-    const link = (t) => ({ artist: t.handle, title: t.title, url: `${base}/${t.handle}/${encodeURIComponent(t.slug)}` });
-    const saved = (table) => db.all(`SELECT t.title, t.slug, u.handle FROM ${table} x JOIN tracks t ON t.id = x.track_id JOIN users u ON u.id = t.user_id WHERE x.user_id = ? AND (${VISIBLE} OR t.user_id = x.user_id) ORDER BY x.created`, me.id).map(link);
+    const link = (t) => ({ artist: t.handle, title: t.title, url: t.web_url || `${base}/${t.handle}/${encodeURIComponent(t.slug)}` });
+    const saved = (table) => db.all(`SELECT t.title, t.slug, t.web_url, u.handle FROM ${table} x JOIN tracks t ON t.id = x.track_id JOIN users u ON u.id = t.user_id WHERE x.user_id = ? AND (${VISIBLE} OR t.user_id = x.user_id) ORDER BY x.created`, me.id).map(link);
     return {
       exported: new Date().toISOString(),
       profile: { handle: me.handle, name: me.name, bio: me.bio, joined: new Date(me.created).toISOString() },
@@ -242,7 +247,7 @@ export async function createApp(config) {
       }),
       playlists: db.all('SELECT * FROM playlists WHERE user_id = ? ORDER BY created', me.id).map((p) => ({
         title: p.title, description: p.description, visibility: p.visibility,
-        tracks: db.all(`SELECT t.title, t.slug, u.handle FROM playlist_tracks x JOIN tracks t ON t.id = x.track_id JOIN users u ON u.id = t.user_id WHERE x.playlist_id = ? AND (${VISIBLE} OR t.user_id = ?) ORDER BY x.position`, p.id, me.id).map(link),
+        tracks: db.all(`SELECT t.title, t.slug, t.web_url, u.handle FROM playlist_tracks x JOIN tracks t ON t.id = x.track_id JOIN users u ON u.id = t.user_id WHERE x.playlist_id = ? AND (${VISIBLE} OR t.user_id = ?) ORDER BY x.position`, p.id, me.id).map(link),
       })),
       likes: saved('likes'), reposts: saved('reposts'),
       following: db.all('SELECT u.handle FROM follows f JOIN users u ON u.id = f.target_id WHERE f.user_id = ? ORDER BY f.created', me.id).map((u) => u.handle),
@@ -255,7 +260,12 @@ export async function createApp(config) {
     const body = await readJson(ctx.req);
     if (!await checkPassword(String(body.password ?? ''), me.password)) fail(403, 'Your password is not right.');
     const mine = db.all('SELECT id FROM tracks WHERE user_id = ?', me.id);
-    db.run('DELETE FROM users WHERE id = ?', me.id);
+    tell.userDeleted(me);
+    db.tx(() => {
+      db.run('DELETE FROM users WHERE id = ?', me.id);
+      // The name stays taken, so nobody can step into a deleted account's place.
+      db.run('INSERT OR IGNORE INTO retired_handles VALUES (?)', me.handle);
+    });
     await Promise.all([...mine.map(deleteTrackFiles), rm(file.avatar(me), { force: true })]);
     ctx.res.setHeader('Set-Cookie', cookie('', 0));
     return {};
@@ -319,6 +329,7 @@ export async function createApp(config) {
         for (const tag of tags) db.run('INSERT INTO tags VALUES (?,?)', t.id, tag);
       }
     });
+    tell.trackChanged(t.id);
     return { track: trackJson(ownTrack(ctx), ctx.me) };
   });
   on('PUT', '/api/tracks/:id/art', async (ctx) => {
@@ -326,10 +337,12 @@ export async function createApp(config) {
     throttle(ctx, 'image', 60, HOUR);
     await saveImage(ctx, file.art(t));
     db.run('UPDATE tracks SET art = ? WHERE id = ?', Date.now(), t.id);
+    tell.trackChanged(t.id);
     return { track: trackJson(ownTrack(ctx), ctx.me) };
   });
   on('DELETE', '/api/tracks/:id', async (ctx) => {
     const t = ownTrack(ctx);
+    tell.trackDeleted(t);
     db.run('DELETE FROM tracks WHERE id = ?', t.id);
     await deleteTrackFiles(t);
     return {};
@@ -349,12 +362,12 @@ export async function createApp(config) {
     const params = tag ? { tag } : {};
     if (ctx.query.get('sort') === 'top') {
       return trackPage(ctx, `JOIN (SELECT track_id, count(*) AS n FROM plays WHERE hour > :since GROUP BY track_id) p ON p.track_id = t.id
-        WHERE ${VISIBLE}${filter} ORDER BY p.n DESC, t.published DESC, t.id`, { ...params, since: Math.floor(Date.now() / HOUR) - 7 * 24 });
+        WHERE ${VISIBLE} AND ${LOCAL}${filter} ORDER BY p.n DESC, t.published DESC, t.id`, { ...params, since: Math.floor(Date.now() / HOUR) - 7 * 24 });
     }
-    return trackPage(ctx, `WHERE ${VISIBLE}${filter} ORDER BY t.published DESC, t.id`, params);
+    return trackPage(ctx, `WHERE ${VISIBLE}${tag ? filter : ` AND ${LOCAL}`} ORDER BY t.published DESC, t.id`, params);
   });
   on('GET', '/api/tags', () => ({
-    tags: db.all(`SELECT g.tag, count(*) AS n FROM tags g JOIN tracks t ON t.id = g.track_id JOIN users u ON u.id = t.user_id WHERE ${VISIBLE} GROUP BY g.tag ORDER BY n DESC, g.tag LIMIT 24`),
+    tags: db.all(`SELECT g.tag, count(*) AS n FROM tags g JOIN tracks t ON t.id = g.track_id JOIN users u ON u.id = t.user_id WHERE ${VISIBLE} AND ${LOCAL} GROUP BY g.tag ORDER BY n DESC, g.tag LIMIT 24`),
   }));
   on('GET', '/api/feed', (ctx) => {
     need(ctx);
@@ -385,12 +398,15 @@ export async function createApp(config) {
   });
 
   // ---- Profiles ----
-  on('GET', '/api/users/:handle', (ctx) => {
+  on('GET', '/api/users/:handle', async (ctx) => {
+    await federation.freshUser(getUser(ctx.params.handle));
     const u = getUser(ctx.params.handle);
+    const following = ctx.me && db.get('SELECT * FROM follows WHERE user_id = ? AND target_id = ?', ctx.me.id, u.id);
     const count = (sql) => db.get(sql, u.id).n;
     return { user: {
       ...userCard(u), bio: u.bio, joined: u.created, mine: ctx.me?.id === u.id,
-      following: !!ctx.me && !!db.get('SELECT 1 FROM follows WHERE user_id = ? AND target_id = ?', ctx.me.id, u.id),
+      following: !!following, pending: !!following?.pending,
+      ...(u.domain ? { original: { server: u.domain, url: u.web_url } } : { address: federation.enabled ? `@${u.handle}@${federation.host}` : null }),
       counts: {
         followers: count('SELECT count(*) AS n FROM follows f JOIN users x ON x.id = f.user_id WHERE f.target_id = ? AND x.suspended = 0'),
         following: count('SELECT count(*) AS n FROM follows f JOIN users x ON x.id = f.target_id WHERE f.user_id = ? AND x.suspended = 0'),
@@ -409,33 +425,55 @@ export async function createApp(config) {
     const u = getUser(ctx.params.handle);
     if (u.id === me.id) fail(400, "You can't follow yourself.");
     throttle(ctx, 'social', 600, HOUR);
-    if (db.run('INSERT OR IGNORE INTO follows VALUES (?,?,?)', me.id, u.id, Date.now()).changes) notify(u.id, me, 'follow');
-    return { following: true };
+    if (u.domain && !federation.enabled) fail(400, 'Connections to other servers are turned off here.');
+    const created = Date.now();
+    if (db.run('INSERT OR IGNORE INTO follows (user_id, target_id, created, pending) VALUES (?,?,?,?)', me.id, u.id, created, u.domain ? 1 : 0).changes) {
+      if (u.domain) tell.follow(me, u, created, true); else notify(u.id, me, 'follow');
+    }
+    return { following: true, pending: !!db.get('SELECT pending FROM follows WHERE user_id = ? AND target_id = ?', me.id, u.id)?.pending };
   });
   on('DELETE', '/api/users/:handle/follow', (ctx) => {
-    db.run('DELETE FROM follows WHERE user_id = ? AND target_id = ?', need(ctx).id, getUser(ctx.params.handle).id);
+    const me = need(ctx);
+    const u = getUser(ctx.params.handle);
+    const old = db.get('SELECT * FROM follows WHERE user_id = ? AND target_id = ?', me.id, u.id);
+    db.run('DELETE FROM follows WHERE user_id = ? AND target_id = ?', me.id, u.id);
+    if (old) tell.follow(me, u, old.created, false);
     return { following: false };
   });
 
   // ---- One track ----
   on('GET', '/api/tracks/:id', (ctx) => ({ track: trackJson(getTrack(ctx), ctx.me) }));
-  on('GET', '/api/users/:handle/tracks/:slug', (ctx) => ({
-    track: trackJson(getTrack(ctx, 'u.handle = :handle AND t.slug = :slug', { handle: ctx.params.handle.toLowerCase(), slug: ctx.params.slug }), ctx.me),
-  }));
+  on('GET', '/api/users/:handle/tracks/:slug', async (ctx) => {
+    const find = () => getTrack(ctx, 'u.handle = :handle AND t.slug = :slug', { handle: ctx.params.handle.toLowerCase(), slug: ctx.params.slug });
+    await federation.freshTrack(find());
+    return { track: trackJson(find(), ctx.me) };
+  });
   for (const [table, verb] of [['likes', 'like'], ['reposts', 'repost']]) {
-    const count = (t) => db.get(`SELECT count(*) AS n FROM ${table} WHERE track_id = ?`, t.id).n;
+    const count = (t) => Math.max(db.get(`SELECT count(*) AS n FROM ${table} WHERE track_id = ?`, t.id).n, db.get(`SELECT remote_${table} AS n FROM tracks WHERE id = ?`, t.id).n);
+    // The other server's total only comes with its next update, so keep it in step until then.
+    const adjust = (t, by) => { if (t.uri) db.run(`UPDATE tracks SET remote_${table} = max(0, remote_${table} + ?) WHERE id = ?`, by, t.id); };
     on('PUT', `/api/tracks/:id/${verb}`, (ctx) => {
       const me = need(ctx);
       const t = getTrack(ctx);
       if (verb === 'repost' && t.visibility === 'private') fail(400, "Private tracks can't be reposted.");
       throttle(ctx, 'social', 600, HOUR);
-      if (db.run(`INSERT OR IGNORE INTO ${table} VALUES (?,?,?)`, me.id, t.id, Date.now()).changes) notify(t.user_id, me, verb, t.id);
+      const created = Date.now();
+      if (db.run(`INSERT OR IGNORE INTO ${table} VALUES (?,?,?)`, me.id, t.id, created).changes) {
+        adjust(t, 1);
+        if (!t.uri) notify(t.user_id, me, verb, t.id);
+        if (t.visibility === 'public') tell[verb](me, t, created, true);
+      }
       return { on: true, count: count(t) };
     });
     on('DELETE', `/api/tracks/:id/${verb}`, (ctx) => {
       const me = need(ctx);
       const t = getTrack(ctx);
+      const old = db.get(`SELECT * FROM ${table} WHERE user_id = ? AND track_id = ?`, me.id, t.id);
       db.run(`DELETE FROM ${table} WHERE user_id = ? AND track_id = ?`, me.id, t.id);
+      if (old) {
+        adjust(t, -1);
+        if (t.visibility === 'public') tell[verb](me, t, old.created, false);
+      }
       return { on: false, count: count(t) };
     });
   }
@@ -466,15 +504,18 @@ export async function createApp(config) {
     const words = text(body.body, 'Comment', { min: 1, max: 500 });
     const at = Math.min(Math.max(0, Math.round(Number(body.at) || 0)), t.duration);
     const { lastInsertRowid } = db.run('INSERT INTO comments (track_id, user_id, at, body, created) VALUES (?,?,?,?,?)', t.id, me.id, at, words, Date.now());
-    notify(t.user_id, me, 'comment', t.id, lastInsertRowid);
+    if (!t.uri) notify(t.user_id, me, 'comment', t.id, lastInsertRowid);
+    const c = db.get(`${COMMENT} WHERE c.id = ?`, lastInsertRowid);
+    tell.comment(me, c, t);
     ctx.status = 201;
-    return { comment: commentJson(db.get(`${COMMENT} WHERE c.id = ?`, lastInsertRowid), ctx, t) };
+    return { comment: commentJson(c, ctx, t) };
   });
   on('DELETE', '/api/comments/:id', (ctx) => {
     const me = need(ctx);
     const c = db.get('SELECT c.*, t.user_id AS owner FROM comments c JOIN tracks t ON t.id = c.track_id WHERE c.id = ?', ctx.params.id);
     if (!c || !(me.id === c.user_id || me.id === c.owner || me.admin)) fail(404, 'This comment is not yours to remove.');
     db.run('DELETE FROM comments WHERE id = ?', c.id);
+    tell.commentDeleted(c, tracks(me, 'WHERE t.id = :id', { id: c.track_id })[0]);
     return {};
   });
   on('GET', '/api/activity', (ctx) => {
@@ -583,14 +624,16 @@ export async function createApp(config) {
     needAdmin(ctx);
     const reason = text((await readJson(ctx.req)).reason, 'Reason', { min: 1, max: 500 });
     db.run('UPDATE tracks SET removed = ? WHERE id = ?', reason, ctx.params.id);
+    tell.trackChanged(ctx.params.id);
     return {};
   });
-  on('POST', '/api/admin/tracks/:id/restore', (ctx) => { needAdmin(ctx); db.run('UPDATE tracks SET removed = NULL WHERE id = ?', ctx.params.id); return {}; });
+  on('POST', '/api/admin/tracks/:id/restore', (ctx) => { needAdmin(ctx); db.run('UPDATE tracks SET removed = NULL WHERE id = ?', ctx.params.id); tell.trackChanged(ctx.params.id); return {}; });
   for (const [verb, value] of [['suspend', 1], ['unsuspend', 0]]) {
     on('POST', `/api/admin/users/:handle/${verb}`, (ctx) => {
       const me = needAdmin(ctx);
       if (ctx.params.handle === me.handle) fail(400, "You can't suspend yourself.");
       db.run('UPDATE users SET suspended = ? WHERE handle = ?', value, ctx.params.handle);
+      for (const t of db.all('SELECT t.id FROM tracks t JOIN users u ON u.id = t.user_id WHERE u.handle = ?', ctx.params.handle)) tell.trackChanged(t.id);
       return {};
     });
   }
@@ -600,11 +643,12 @@ export async function createApp(config) {
   on('GET', '/media/stream/:id.m4a', async (ctx) => {
     const t = getTrack(ctx);
     if (t.status !== 'ready') fail(404, 'This track is still being converted.');
+    if (t.uri) { await federation.relay(ctx, t); return; }
     await sendFile(ctx.req, ctx.res, file.stream(t), { 'Content-Type': 'audio/mp4', 'Cache-Control': cacheFor(t) });
   });
   on('GET', '/media/original/:id', async (ctx) => {
     const t = getTrack(ctx);
-    if (!t.downloadable && t.user_id !== ctx.me?.id) fail(403, 'The artist has not turned on downloads for this track.');
+    if (t.uri || (!t.downloadable && t.user_id !== ctx.me?.id)) fail(403, 'The artist has not turned on downloads for this track.');
     const ascii = t.file_name.replace(/[^\x20-\x7e]|["\\]/g, '_');
     const encoded = encodeURIComponent(t.file_name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16)}`);
     await sendFile(ctx.req, ctx.res, file.original(t), {
@@ -632,6 +676,7 @@ export async function createApp(config) {
 
   on('GET', '/:handle/feed.xml', (ctx) => {
     const u = getUser(ctx.params.handle);
+    if (u.domain) fail(404, "This artist's feed is on their own server.");
     const list = tracks(null, `WHERE t.user_id = :user AND ${VISIBLE} ORDER BY t.published DESC, t.id LIMIT 200`, { user: u.id });
     const sizes = new Map(list.map((t) => [t.id, Math.round(t.duration / 1000 * config.bitrate * 125)]));
     const x = escapeXml;
@@ -660,6 +705,7 @@ ${list.map((t) => { const j = trackJson(t); return `<item>
     let slug;
     try { slug = decodeURIComponent(match[2]); } catch { fail(404, 'That is not a track on this server.'); }
     const t = getTrack({ ...ctx, me: null, query: target.searchParams }, 'u.handle = :handle AND t.slug = :slug', { handle: match[1].toLowerCase(), slug });
+    if (t.uri) fail(404, 'That track is on another server.');
     return { version: '1.0', type: 'rich', provider_name: config.siteName, provider_url: ctx.origin, title: t.title, author_name: t.user_name, author_url: `${ctx.origin}/${t.handle}`, width: 640, height: 152, html: embedCode(ctx, t) };
   });
   on('GET', '/embed/:id', (ctx) => {
@@ -669,7 +715,9 @@ ${list.map((t) => { const j = trackJson(t); return `<item>
   });
 
   // Every other address is a page of the app. Known tracks and people also get tags for link previews.
+  const redirect = (ctx, to) => { ctx.res.writeHead(302, { Location: to, Vary: 'Accept', 'Content-Length': 0 }).end(); };
   function page(ctx) {
+    ctx.res.setHeader('Vary', 'Accept');
     const parts = ctx.path.split('/').filter(Boolean);
     let status = 200;
     let title = config.siteName;
@@ -678,24 +726,29 @@ ${list.map((t) => { const j = trackJson(t); return `<item>
     try {
       if (parts.length === 2 && !RESERVED.has(parts[0])) {
         const t = getTrack(ctx, 'u.handle = :handle AND t.slug = :slug', { handle: parts[0].toLowerCase(), slug: parts[1] });
+        if (federation.enabled && !t.uri && t.visibility === 'public' && wantsActivity(ctx.req)) return redirect(ctx, federation.trackUri(t));
         const j = trackJson(t, ctx.me);
         title = `${t.title} by ${t.user_name}`;
         meta = tag('og:type', 'music.song') + tag('og:title', title) + tag('og:description', t.description.slice(0, 200)) + tag('og:url', ctx.origin + j.url)
           + (j.art ? tag('og:image', ctx.origin + j.art) : '')
           + `<link rel="alternate" type="application/json+oembed" href="${escapeXml(`${ctx.origin}/oembed?url=${encodeURIComponent(ctx.origin + j.url)}`)}">\n`;
+        if (t.uri) meta += `<link rel="canonical" href="${escapeXml(t.web_url)}">\n`;
+        else if (federation.enabled && t.visibility === 'public') meta += `<link rel="alternate" type="application/activity+json" href="${escapeXml(federation.trackUri(t))}">\n`;
         if (t.visibility === 'private') meta += '<meta name="robots" content="noindex">\n';
       } else if (parts.length === 1 && !RESERVED.has(parts[0])) {
         const u = getUser(parts[0]);
+        if (federation.enabled && !u.domain && wantsActivity(ctx.req)) return redirect(ctx, federation.actorUri(u));
         title = u.name;
         meta = tag('og:type', 'profile') + tag('og:title', u.name) + tag('og:description', u.bio.slice(0, 200))
-          + `<link rel="alternate" type="application/rss+xml" href="/${u.handle}/feed.xml">\n`;
+          + (u.domain ? `<link rel="canonical" href="${escapeXml(u.web_url)}">\n` : `<link rel="alternate" type="application/rss+xml" href="/${u.handle}/feed.xml">\n`)
+          + (federation.enabled && !u.domain ? `<link rel="alternate" type="application/activity+json" href="${escapeXml(federation.actorUri(u))}">\n` : '');
       }
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
       status = error.status;
     }
     const heading = title === config.siteName ? title : `${title} | ${config.siteName}`;
-    ctx.send(status, 'text/html; charset=utf-8', indexHtml.replace('<!--head-->', () => `<title>${escapeXml(heading)}</title>\n${meta}`));
+    return ctx.send(status, 'text/html; charset=utf-8', indexHtml.replace('<!--head-->', () => `<title>${escapeXml(heading)}</title>\n${meta}`));
   }
 
   // ---- The server itself ----
@@ -719,7 +772,8 @@ ${list.map((t) => { const j = trackJson(t); return `<item>
       };
       const method = req.method === 'HEAD' ? 'GET' : req.method;
       // Other sites can't add this header without permission we never give, so they can't act as a signed-in visitor.
-      if (method !== 'GET' && req.headers['x-requested-with'] !== 'bsm') fail(403, 'Add the header X-Requested-With: bsm.');
+      // Messages from other servers don't use cookies; their signature is checked instead.
+      if (method !== 'GET' && !pathName.startsWith('/ap/') && req.headers['x-requested-with'] !== 'bsm') fail(403, 'Add the header X-Requested-With: bsm.');
       const route = find(method, pathName);
       if (route) {
         ctx.params = route.params;
@@ -728,7 +782,7 @@ ${list.map((t) => { const j = trackJson(t); return `<item>
           const body = JSON.stringify(result);
           res.writeHead(ctx.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) }).end(method !== req.method ? undefined : body);
         }
-      } else if (method === 'GET' && !/^\/(api|media|static)\//.test(pathName)) page(ctx);
+      } else if (method === 'GET' && !/^\/(api|media|static|ap|\.well-known)\//.test(pathName)) page(ctx);
       else fail(404, 'Not found.');
     } catch (error) {
       if (res.headersSent) return res.destroy();
@@ -747,12 +801,13 @@ ${list.map((t) => { const j = trackJson(t); return `<item>
   sweep.unref();
 
   return {
-    server, db,
-    idle: async () => { while (working) await working; },
+    server, db, federation,
+    idle: async () => { while (working || federation.busy()) await Promise.all([working, federation.settle()]); },
     async close() {
       clearInterval(sweep);
       limits.stop();
       queue.length = 0;
+      await federation.close();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
       await working;

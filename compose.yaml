@@ -6,6 +6,7 @@ services:
     volumes: ["music:/data"]
     environment:
       PUBLIC_URL: ${PUBLIC_URL:-}
+      FEDERATION: ${FEDERATION:-off}
       TRUST_PROXY: ${TRUST_PROXY:-}
       REGISTRATION: ${REGISTRATION:-open}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-1024}
